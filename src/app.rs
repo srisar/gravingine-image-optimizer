@@ -356,8 +356,14 @@ pub fn run() -> Result<(), slint::PlatformError> {
         });
     }
 
-    // The native window exists once the event loop runs.
-    slint::Timer::single_shot(Duration::ZERO, || with_app(App::on_window_ready));
+    // The native window is created some time after the event loop starts: wait for it.
+    let ready = app.clone();
+    slint::spawn_local(async move {
+        if ready.ui.window().winit_window().await.is_ok() {
+            ready.on_window_ready();
+        }
+    })
+    .map_err(|e| slint::PlatformError::Other(e.to_string()))?;
     #[cfg(any(debug_assertions, feature = "snapshot"))]
     snapshot::schedule();
 

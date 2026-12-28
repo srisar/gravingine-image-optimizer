@@ -42,7 +42,7 @@ Gravingine Image Optimizer turns folders of source images into smaller, web-read
 
 ## Brand Commitments
 
-- Product name: **Gravingine Image Optimizer** (window title). No logo, icon or voice guidelines exist yet.
+- Product name: **Gravingine Image Optimizer** (window title). The logo is `res/gravingine.ico`: a glass picture frame on an orange-to-red circle. No voice guidelines exist yet.
 
 ## Evidence on Hand
 

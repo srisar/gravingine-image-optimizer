@@ -1520,18 +1520,13 @@ component AboutDialog inherits Rectangle {
                     VerticalLayout {
                         alignment: center;
                         padding-top: 8px;
-                        Rectangle {
+                        Image {
+                            source: @image-url("../res/gravingine-logo.png");
                             width: 64px;
                             height: 64px;
-                            border-radius: 16px;
-                            background: Palette.control-background;
-                            Image {
-                                source: @image-url("../res/gravingine-logo.svg");
-                                width: 44px;
-                                height: 44px;
-                                accessible-role: image;
-                                accessible-label: "Gravingine logo";
-                            }
+                            image-rendering: smooth;
+                            accessible-role: image;
+                            accessible-label: "Gravingine logo";
                         }
                     }
                     VerticalLayout {
