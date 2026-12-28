@@ -6,8 +6,9 @@
 //! output. Text uses the fonts installed on Windows, loaded the first time an SVG is opened.
 
 use std::sync::{Arc, OnceLock};
+use std::thread;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use resvg::tiny_skia;
 use resvg::usvg::{self, fontdb};
 
@@ -16,6 +17,9 @@ pub const MAX_SIDE: u32 = 16_384;
 /// The most pixels an SVG is drawn with (RGBA, 4 bytes each): the same memory limit as
 /// decoding any other image.
 const MAX_PIXELS: u64 = 512 * 1024 * 1024 / 4;
+/// The stack of the threads SVGs are parsed, drawn and dropped on (see [`on_deep_stack`]).
+/// Only address space until it's used.
+const STACK_SIZE: usize = 256 * 1024 * 1024;
 
 /// Whether `bytes` look like an SVG: gzip data (SVGZ), or XML text whose first element is
 /// `<svg`.
@@ -23,19 +27,43 @@ pub fn is_svg(bytes: &[u8]) -> bool {
     if bytes.starts_with(&[0x1f, 0x8b]) {
         return true;
     }
-    let head = &bytes[..bytes.len().min(4096)];
-    let text = String::from_utf8_lossy(head);
-    let text = text.trim_start_matches('\u{feff}').trim_start();
-    text.starts_with('<') && text.contains("<svg")
+    let text = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes).trim_ascii_start();
+    // The whole file is searched: a comment or DOCTYPE of any length can come first. No other
+    // image format starts with '<', so only text files get that far.
+    text.starts_with(b"<") && text.windows(4).any(|w| w == b"<svg")
+}
+
+/// Run `f` on a thread with a deep stack and wait for it. usvg and resvg go through nested
+/// elements recursively, and the nesting usvg accepts (1024 levels) overflows the stack of
+/// an ordinary thread, which would take the whole app down.
+fn on_deep_stack<T: Send>(f: impl FnOnce() -> T + Send) -> Result<T> {
+    thread::scope(|scope| {
+        let worker = thread::Builder::new().name("svg".into()).stack_size(STACK_SIZE).spawn_scoped(scope, f);
+        worker.context("starting a thread for the SVG")?.join().map_err(|_| anyhow!("can't draw this SVG"))
+    })
 }
 
 /// A parsed SVG.
 pub struct Svg {
-    tree: usvg::Tree,
+    /// Always there until it's dropped.
+    tree: Option<usvg::Tree>,
+}
+
+impl Drop for Svg {
+    /// Dropping nested groups is recursive too.
+    fn drop(&mut self) {
+        let tree = self.tree.take();
+        let _ = on_deep_stack(move || drop(tree));
+    }
 }
 
 impl Svg {
     pub fn parse(bytes: &[u8]) -> Result<Self> {
+        let tree = on_deep_stack(|| Self::parse_tree(bytes))??;
+        Ok(Svg { tree: Some(tree) })
+    }
+
+    fn parse_tree(bytes: &[u8]) -> Result<usvg::Tree> {
         let options = usvg::Options {
             // No `resources_dir` and a resolver that refuses every link: only embedded
             // images are drawn.
@@ -46,14 +74,17 @@ impl Svg {
             fontdb: system_fonts(),
             ..usvg::Options::default()
         };
-        let tree = usvg::Tree::from_data(bytes, &options).context("unsupported or corrupt SVG")?;
-        Ok(Svg { tree })
+        usvg::Tree::from_data(bytes, &options).context("unsupported or corrupt SVG")
+    }
+
+    fn tree(&self) -> &usvg::Tree {
+        self.tree.as_ref().expect("only taken when dropped")
     }
 
     /// The size the SVG asks for (its `width` and `height`, or its `viewBox`), in pixels,
     /// before any limit.
     fn natural(&self) -> (f64, f64) {
-        let size = self.tree.size();
+        let size = self.tree().size();
         (size.width() as f64, size.height() as f64)
     }
 
@@ -71,7 +102,7 @@ impl Svg {
         };
         let (w, h) = self.natural();
         let transform = tiny_skia::Transform::from_scale((width as f64 / w) as f32, (height as f64 / h) as f32);
-        resvg::render(&self.tree, transform, &mut pixmap.as_mut());
+        on_deep_stack(|| resvg::render(self.tree(), transform, &mut pixmap.as_mut()))?;
         // tiny-skia's pixels are premultiplied; the rest of the app uses straight alpha.
         let mut rgba = pixmap.take();
         for px in rgba.as_chunks_mut::<4>().0 {
@@ -131,6 +162,37 @@ mod tests {
         assert!(is_svg(&[0x1f, 0x8b, 8, 0]));
         assert!(!is_svg(b"<html><body></body></html>"));
         assert!(!is_svg(b"\x89PNG\r\n\x1a\n"));
+    }
+
+    #[test]
+    fn recognises_svg_after_a_long_comment() {
+        let svg = format!("<?xml version=\"1.0\"?>\n<!-- {} -->\n{ICON}", "licence text ".repeat(1000));
+        assert!(is_svg(svg.as_bytes()));
+        assert_eq!(Svg::parse(svg.as_bytes()).unwrap().size(), ((24, 12), false));
+    }
+
+    /// `depth` groups inside each other around a red square. The opacity keeps usvg from
+    /// merging them.
+    fn nested(depth: usize) -> String {
+        format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">{}<rect width="8" height="8" fill="#ff0000"/>{}</svg>"##,
+            r#"<g opacity="0.9999">"#.repeat(depth),
+            "</g>".repeat(depth)
+        )
+    }
+
+    /// The deepest nesting usvg accepts is drawn, even from a thread with a small stack
+    /// (1 MB: what the UI thread has), and dropped there too.
+    #[test]
+    fn deeply_nested_groups_dont_overflow_the_stack() {
+        let draw = || {
+            let svg = Svg::parse(nested(1000).as_bytes()).unwrap();
+            let img = svg.render(8, 8).unwrap();
+            assert_eq!(img.get_pixel(4, 4).0[0], 255);
+        };
+        std::thread::Builder::new().stack_size(1024 * 1024).spawn(draw).unwrap().join().unwrap();
+        // Deeper than usvg accepts: an error, not a crash.
+        assert!(Svg::parse(nested(5000).as_bytes()).is_err());
     }
 
     #[test]
