@@ -1,5 +1,5 @@
-//! Windows-only touches for the Slint window: the app icon (the Gravingine logo, drawn at
-//! runtime at each size Windows asks for), which icon font is installed, and a title bar
+//! Windows-only touches for the Slint window: the app icon (the Gravingine logo, scaled to
+//! each size Windows asks for), which icon font is installed, and a title bar
 //! tinted to match the window background.
 
 use std::sync::OnceLock;
@@ -95,7 +95,31 @@ fn icon_from_bgra(size: i32, bgra: &[u8]) -> HICON {
 /// The app icon: the Gravingine logo at the exact pixel size Windows asks for.
 fn app_icon(physical_size: i32) -> HICON {
     let size = physical_size.max(16);
-    icon_from_bgra(size, &crate::logo::logo_bgra(size as u32))
+    icon_from_bgra(size, &logo_bgra(size as u32))
+}
+
+/// The Gravingine logo (256 x 256, the largest image in res/gravingine.ico) scaled to `size` x
+/// `size` straight-alpha BGRA pixels, top row first.
+fn logo_bgra(size: u32) -> Vec<u8> {
+    let png = include_bytes!("../res/gravingine-logo.png");
+    let mut logo = image::load_from_memory_with_format(png, image::ImageFormat::Png).expect("the logo is a PNG").to_rgba8();
+    // Scaled with premultiplied alpha, so clear pixels don't darken the edge of the circle.
+    for px in logo.pixels_mut() {
+        let a = px.0[3] as u32;
+        for c in &mut px.0[..3] {
+            *c = ((*c as u32 * a + 127) / 255) as u8;
+        }
+    }
+    let scaled = image::imageops::resize(&logo, size, size, image::imageops::FilterType::Lanczos3);
+    let mut bgra = scaled.into_raw();
+    for px in bgra.as_chunks_mut::<4>().0 {
+        let a = px[3] as u32;
+        for c in &mut px[..3] {
+            *c = (*c as u32 * 255).checked_div(a).unwrap_or(0).min(255) as u8;
+        }
+        px.swap(0, 2);
+    }
+    bgra
 }
 
 /// Set the window's title bar / taskbar / Alt+Tab icons.
@@ -125,3 +149,23 @@ pub fn tint_title_bar(hwnd: HWND, dark: bool, bg: Rgb, fg: Rgb) {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn logo_is_an_orange_circle_with_clear_corners() {
+        for size in [16, 20, 32, 40] {
+            let bgra = logo_bgra(size);
+            assert_eq!(bgra.len(), (size * size * 4) as usize);
+            let pixel = |x: u32, y: u32| &bgra[((y * size + x) * 4) as usize..][..4];
+            assert_eq!(pixel(0, 0)[3], 0);
+            assert_eq!(pixel(size - 1, size - 1)[3], 0);
+            // Near the top: solid (the artwork's alpha is 253 there), and more red than blue
+            // (so the channels aren't swapped).
+            let top = pixel(size / 2, size / 8);
+            assert!(top[3] >= 250, "{top:?}");
+            assert!(top[2] > 200 && top[0] < 100, "{top:?}");
+        }
+    }
+}

@@ -54,13 +54,12 @@ fn main() {
     }
 }
 
-/// The exe's icon (the Gravingine logo, drawn by src/logo.rs, so Explorer, the taskbar
-/// pin and shortcuts show it) and its version information (file Properties > Details).
+/// The exe's icon (the Gravingine logo, res/gravingine.ico, so Explorer, the taskbar pin
+/// and shortcuts show it) and its version information (file Properties > Details).
 fn embed_icon_and_version() {
-    println!("cargo:rerun-if-changed=src/logo.rs");
+    let ico = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("res/gravingine.ico");
+    println!("cargo:rerun-if-changed={}", ico.display());
     let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
-    let ico = out.join("app.ico");
-    std::fs::write(&ico, logo::ico(&[16, 20, 24, 32, 40, 48, 64, 96, 128, 256])).unwrap();
 
     let version = std::env::var("CARGO_PKG_VERSION").unwrap();
     let numbers: Vec<u16> = version.split(['.', '-', '+']).filter_map(|p| p.parse().ok()).chain([0; 4]).take(4).collect();
@@ -101,7 +100,3 @@ END
     std::fs::write(&rc_path, rc).unwrap();
     embed_resource::compile(&rc_path, embed_resource::NONE).manifest_optional().unwrap();
 }
-
-#[path = "src/logo.rs"]
-#[allow(dead_code)]
-mod logo;
